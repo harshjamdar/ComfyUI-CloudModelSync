@@ -28,9 +28,17 @@ Eliminate manual terminal `wget`/`curl` downloads and local browser transfers wh
 
 ## Google Colab Installation
 
-Run this single cell in your Colab notebook (after ComfyUI is cloned to `/content/ComfyUI` and before starting ComfyUI via your preferred tunnel such as Cloudflare/ngrok):
+### In Colab Terminal (bash)
+Run this command in the Colab terminal (after ComfyUI is cloned to `/content/ComfyUI` and before starting ComfyUI via your preferred tunnel such as Cloudflare/ngrok):
 
 ```bash
+apt-get -qq update && apt-get -qq install -y aria2 && git clone https://github.com/harshjamdar/ComfyUI-CloudModelSync.git /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync && pip install -q -r /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync/requirements.txt
+```
+
+### In a Colab Notebook Cell
+Prefix the command with `!` (or use `%%bash` at the top of the cell):
+
+```python
 !apt-get -qq update && apt-get -qq install -y aria2 && git clone https://github.com/harshjamdar/ComfyUI-CloudModelSync.git /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync && pip install -q -r /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync/requirements.txt
 ```
 
