@@ -264,12 +264,65 @@ class CloudModelSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(deleted["ok"])
         self.assertFalse(sample.exists())
 
+    async def test_corrupted_scan_and_repair(self) -> None:
+        vae_dir = Path(self.classifier.resolve_target_directory("vae"))
+        vae_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Valid safetensors
+        valid_hdr = json.dumps({"w": {"dtype": "F16", "shape": [4], "data_offsets": [0, 8]}}).encode("utf-8")
+        valid_payload = struct.pack("<Q", len(valid_hdr)) + valid_hdr + (b"\x00" * 8)
+        (vae_dir / "valid_ae.safetensors").write_bytes(valid_payload)
+
+        # 2. HTML webpage saved as safetensors
+        (vae_dir / "html_ae.safetensors").write_bytes(b"<!DOCTYPE html><html><body>Login</body></html>")
+
+        # 3. Truncated safetensors (claims 1000 bytes tensor data, only 8 bytes present)
+        trunc_hdr = json.dumps({"w": {"dtype": "F16", "shape": [500], "data_offsets": [0, 1000]}}).encode("utf-8")
+        (vae_dir / "trunc_ae.safetensors").write_bytes(struct.pack("<Q", len(trunc_hdr)) + trunc_hdr + (b"\x00" * 8))
+
+        scan = self.storage.scan_corrupted_models("vae")
+        self.assertEqual(scan["scanned_count"], 3)
+        self.assertEqual(scan["corrupted_count"], 2)
+        bad_names = {item["filename"] for item in scan["corrupted"]}
+        self.assertEqual(bad_names, {"html_ae.safetensors", "trunc_ae.safetensors"})
+
+        async def handle_dl(_request: web.Request) -> web.Response:
+            return web.Response(body=valid_payload, headers={"Content-Length": str(len(valid_payload))})
+
+        app = web.Application()
+        app.router.add_get("/ae.safetensors", handle_dl)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+
+        try:
+            rep = await self.storage.repair_corrupted_model(
+                category="vae",
+                filename="html_ae.safetensors",
+                resolver=self.resolver,
+                url_override=f"http://127.0.0.1:{port}/ae.safetensors",
+            )
+            self.assertTrue(rep["ok"])
+            self.assertTrue(rep["deleted"])
+            self.assertTrue(rep["resolved"])
+            tid = rep["task"]["task_id"]
+            for _ in range(50):
+                t = next((x for x in self.dm.list_tasks() if x["task_id"] == tid), None)
+                if t and t["status"] in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(self.storage.scan_corrupted_models("vae")["corrupted_count"], 1)
+        finally:
+            await runner.cleanup()
+
     def test_routes_registration(self) -> None:
         class MockServer:
             routes = web.RouteTableDef()
 
         self.assertTrue(register_routes(MockServer()))
-        self.assertEqual(len(list(MockServer.routes)), 23)
+        self.assertEqual(len(list(MockServer.routes)), 25)
 
 
 if __name__ == "__main__":

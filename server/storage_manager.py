@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +114,184 @@ class StorageManager:
             "category": category,
             "filename": cleaned,
             "freed_bytes": freed,
+        }
+
+    @staticmethod
+    def inspect_file_integrity(path: Path) -> str | None:
+        """Return a corruption reason if the model file is damaged/HTML/truncated, else None."""
+        if not path.is_file():
+            return "File does not exist"
+        if path.name.endswith((".part", ".aria2")):
+            return "Incomplete partial download"
+
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            return f"Cannot stat file: {exc}"
+
+        if size == 0:
+            return "Empty file (0 bytes)"
+
+        try:
+            with open(path, "rb") as f:
+                head = f.read(512)
+        except OSError as exc:
+            return f"Unreadable file: {exc}"
+
+        lower_prefix = head.lstrip()[:64].lower()
+        if (
+            lower_prefix.startswith(b"<!doctype html")
+            or lower_prefix.startswith(b"<html")
+            or lower_prefix.startswith(b"<head")
+            or lower_prefix.startswith(b"<?xml")
+            or lower_prefix.startswith(b'{"error"')
+        ):
+            return "HTML/error webpage saved as model file"
+
+        suffix = path.suffix.lower()
+        if suffix == ".safetensors":
+            if len(head) < 10:
+                return "Invalid .safetensors file (too small)"
+            header_len = struct.unpack("<Q", head[:8])[0]
+            if header_len == 0 or header_len > 100 * 1024 * 1024:
+                return "Corrupted .safetensors header length"
+            if 8 + header_len > size:
+                return f"Truncated .safetensors header (expected >{8 + header_len} bytes, got {size})"
+            try:
+                with open(path, "rb") as f:
+                    f.seek(8)
+                    header_bytes = f.read(header_len)
+                header = json.loads(header_bytes.decode("utf-8"))
+                if not isinstance(header, dict):
+                    return "Corrupted .safetensors header (not a JSON object)"
+                max_end = 0
+                for key, val in header.items():
+                    if key == "__metadata__" or not isinstance(val, dict):
+                        continue
+                    offsets = val.get("data_offsets")
+                    if isinstance(offsets, list) and len(offsets) == 2:
+                        end = int(offsets[1])
+                        if end > max_end:
+                            max_end = end
+                expected_size = 8 + header_len + max_end
+                if expected_size > size:
+                    exp_mb = expected_size / (1024 * 1024)
+                    got_mb = size / (1024 * 1024)
+                    return f"Truncated .safetensors file (expected {exp_mb:.2f} MB, got {got_mb:.2f} MB)"
+            except Exception:
+                return "Corrupted .safetensors JSON header"
+        elif suffix == ".gguf":
+            if not head.startswith(b"GGUF"):
+                return "Invalid GGUF magic header"
+
+        return None
+
+    def scan_corrupted_models(self, category: str | None = None) -> dict[str, Any]:
+        """Scan local model directories for HTML error pages, truncated files, or partial downloads."""
+        if category and category not in MODEL_CATEGORIES:
+            raise ValueError(f"Unsupported model category: {category}")
+
+        categories = [category] if category else list(MODEL_CATEGORIES)
+        directories = self.classifier.get_all_directories()
+        scanned_count = 0
+        corrupted: list[dict[str, Any]] = []
+
+        for cat in categories:
+            dir_info = directories.get(cat, {})
+            base_dir = Path(dir_info.get("path") or self.classifier.resolve_target_directory(cat))
+            if not base_dir.exists():
+                continue
+
+            for file_path in base_dir.rglob("*"):
+                if not file_path.is_file():
+                    continue
+                lower_name = file_path.name.lower()
+                is_partial = lower_name.endswith((".part", ".aria2"))
+                is_model = any(lower_name.endswith(ext) for ext in MODEL_EXTENSIONS)
+                if not is_partial and not is_model:
+                    continue
+
+                scanned_count += 1
+                reason = self.inspect_file_integrity(file_path)
+                if reason:
+                    rel_name = file_path.relative_to(base_dir).as_posix()
+                    try:
+                        size_bytes = file_path.stat().st_size
+                    except OSError:
+                        size_bytes = 0
+                    corrupted.append(
+                        {
+                            "category": cat,
+                            "filename": rel_name,
+                            "path": str(file_path),
+                            "size_bytes": size_bytes,
+                            "reason": reason,
+                        }
+                    )
+
+        corrupted.sort(key=lambda item: (item["category"], item["filename"].lower()))
+        return {
+            "scanned_count": scanned_count,
+            "corrupted_count": len(corrupted),
+            "corrupted": corrupted,
+        }
+
+    async def repair_corrupted_model(
+        self,
+        category: str,
+        filename: str,
+        resolver: Any,
+        url_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Delete a corrupted model file and automatically re-resolve + enqueue a fresh download."""
+        deleted = self.delete_local_model(category, filename)
+        if filename.lower().endswith((".part", ".aria2")):
+            return {
+                "ok": True,
+                "category": category,
+                "filename": filename,
+                "deleted": True,
+                "freed_bytes": deleted["freed_bytes"],
+                "resolved": False,
+                "reason": "Removed incomplete partial file",
+            }
+
+        resolved_url = (url_override or "").strip() or None
+        size_bytes = 0
+        expected_sha256 = None
+
+        if not resolved_url:
+            res = await resolver.resolve_model(filename=filename, model_type=category)
+            resolved_url = res.resolved_url
+            size_bytes = res.size_bytes
+            expected_sha256 = res.sha256
+
+        if not resolved_url:
+            return {
+                "ok": True,
+                "category": category,
+                "filename": filename,
+                "deleted": True,
+                "freed_bytes": deleted["freed_bytes"],
+                "resolved": False,
+                "error": "Deleted corrupted file, but could not auto-resolve download URL",
+            }
+
+        task = self.download_manager.enqueue(
+            url=resolved_url,
+            filename=filename,
+            model_type=category,
+            total_bytes=size_bytes,
+            expected_sha256=expected_sha256,
+        )
+        return {
+            "ok": True,
+            "category": category,
+            "filename": filename,
+            "deleted": True,
+            "freed_bytes": deleted["freed_bytes"],
+            "resolved": True,
+            "task": task.to_dict(),
         }
 
     def export_manifest(self) -> dict[str, Any]:

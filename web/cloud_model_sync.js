@@ -67,15 +67,17 @@ const STYLES = `
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    height: 30px;
     background: #18181b;
     color: #fafafa;
-    border: 1px solid #27272a;
+    border: 1px solid #3f3f46;
     border-radius: 6px;
-    padding: 5px 10px;
+    padding: 0 11px;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     margin: 0 4px;
+    white-space: nowrap;
 }
 .cms-menu-btn:hover {
     background: #27272a;
@@ -402,6 +404,7 @@ class CloudModelSyncUI {
         this.showSettings = false;
         this.storageData = null;
         this.storageFilter = "";
+        this.corruptedData = null;
         this.cloudCacheConfig = null;
         this.tokenStatus = null;
         this.serverStatus = null;
@@ -412,6 +415,8 @@ class CloudModelSyncUI {
             hfRepo: false,
             bulk: false,
             storage: false,
+            corruptScan: false,
+            repairing: false,
             syncing: false,
         };
         this._mount();
@@ -520,29 +525,60 @@ class CloudModelSyncUI {
         floating.addEventListener("click", () => this.toggle());
         document.body.appendChild(floating);
 
-        const tryAttachMenu = () => {
-            const menuGroup = document.querySelector(".comfyui-menu .comfyui-button-group, .comfyui-menu-right");
-            if (menuGroup && menuGroup.offsetParent !== null && !document.getElementById("cms-menu-btn")) {
-                const btn = document.createElement("button");
-                btn.id = "cms-menu-btn";
-                btn.className = "cms-menu-btn";
-                btn.title = "Open CloudModelSync (Alt+M)";
-                btn.innerHTML = `<span>CloudSync</span><span class="cms-badge cms-active-badge hidden">0</span>`;
-                btn.addEventListener("click", () => this.toggle());
-                menuGroup.appendChild(btn);
-                return true;
+        const tryAttachNearManager = () => {
+            if (document.getElementById("cms-menu-btn")) return true;
+
+            // 1. Prefer inserting directly beside ComfyUI's visible "Manager" button in the top action bar
+            const buttons = Array.from(document.querySelectorAll("button"));
+            const managerBtn = buttons.find(
+                (b) => b.offsetParent !== null && /\bmanager\b/i.test((b.textContent || "").trim())
+            );
+
+            let targetContainer = null;
+            let insertBeforeNode = null;
+            if (managerBtn && managerBtn.parentElement && managerBtn.parentElement.offsetParent !== null) {
+                targetContainer = managerBtn.parentElement;
+                insertBeforeNode = managerBtn;
+            } else {
+                // 2. Fallback to visible ComfyUI topbar menu containers
+                const fallbackMenu =
+                    app.menu?.settingsGroup?.element ||
+                    document.querySelector(".comfyui-menu .comfyui-button-group, .comfyui-menu-right");
+                if (fallbackMenu && fallbackMenu.offsetParent !== null) {
+                    targetContainer = fallbackMenu;
+                }
             }
-            return false;
+
+            if (!targetContainer) return false;
+
+            const btn = document.createElement("button");
+            btn.id = "cms-menu-btn";
+            btn.className = "cms-menu-btn";
+            btn.title = "Open CloudModelSync (Alt+M)";
+            btn.innerHTML = `<span>CloudModelSync</span><span class="cms-badge cms-active-badge hidden">0</span>`;
+            btn.addEventListener("click", () => this.toggle());
+
+            if (insertBeforeNode) {
+                targetContainer.insertBefore(btn, insertBeforeNode);
+            } else {
+                targetContainer.appendChild(btn);
+            }
+
+            // Only hide the bottom-right floating fallback if the topbar button is actually visible
+            if (btn.offsetParent !== null) {
+                floating.remove();
+            }
+            return true;
         };
 
-        if (!tryAttachMenu()) {
+        if (!tryAttachNearManager()) {
             const observer = new MutationObserver(() => {
-                if (tryAttachMenu()) {
+                if (tryAttachNearManager()) {
                     observer.disconnect();
                 }
             });
             observer.observe(document.body, { childList: true, subtree: true });
-            setTimeout(() => observer.disconnect(), 8000);
+            setTimeout(() => observer.disconnect(), 15000);
         }
 
         window.addEventListener("keydown", (e) => {
@@ -713,6 +749,49 @@ class CloudModelSyncUI {
         } finally {
             this.busy.storage = false;
             if (this.isOpen && this.activeTab === "storage") this.render();
+        }
+    }
+
+    async scanCorruptedModels() {
+        this.busy.corruptScan = true;
+        this.setToast("Scanning local models for corruption...");
+        if (this.isOpen && this.activeTab === "storage") this.render();
+        try {
+            const q = this.storageFilter ? `?category=${encodeURIComponent(this.storageFilter)}` : "";
+            this.corruptedData = await apiJson(`/cloud_model_sync/storage/corrupted${q}`);
+            const cnt = this.corruptedData.corrupted_count || 0;
+            this.setToast(cnt > 0 ? `Found ${cnt} corrupted/incomplete file(s).` : "All scanned model files are healthy.");
+        } catch (err) {
+            this.setToast(`Corruption scan failed: ${err.message}`);
+        } finally {
+            this.busy.corruptScan = false;
+            if (this.isOpen && this.activeTab === "storage") this.render();
+        }
+    }
+
+    async repairCorruptedModels(items) {
+        if (!Array.isArray(items) || items.length === 0) return;
+        this.busy.repairing = true;
+        this.setToast(`Repairing ${items.length} corrupted model(s)...`);
+        if (this.isOpen && this.activeTab === "storage") this.render();
+        try {
+            const res = await apiJson("/cloud_model_sync/storage/repair", {
+                method: "POST",
+                body: JSON.stringify({ items }),
+            });
+            this.setToast(`Deleted ${res.repaired_count} file(s), queued ${res.queued_count} re-download(s).`);
+            await this.scanCorruptedModels();
+            await this.refreshStorage();
+            if (res.queued_count > 0) {
+                await this.refreshQueue();
+                this.activeTab = "queue";
+                this._syncTabButtons();
+            }
+        } catch (err) {
+            this.setToast(`Repair failed: ${err.message}`);
+        } finally {
+            this.busy.repairing = false;
+            this.render();
         }
     }
 
@@ -1351,6 +1430,26 @@ class CloudModelSyncUI {
                     </div>
                 `).join("");
 
+        const corruptedList = this.corruptedData?.corrupted || [];
+        const corruptHtml = this.busy.corruptScan
+            ? `<div class="cms-status-line">Inspecting safetensors headers &amp; file signatures...</div>`
+            : !this.corruptedData
+                ? `<div class="cms-status-line">Scan for 132 KB HTML pages, truncated safetensors, or partial downloads.</div>`
+                : corruptedList.length === 0
+                    ? `<div class="cms-status-line">Checked ${this.corruptedData.scanned_count} file(s): 0 corrupted.</div>`
+                    : corruptedList.map((c, idx) => `
+                        <div class="cms-card-row" style="padding:6px 0; border-bottom:1px solid #18181b;">
+                            <div style="min-width:0;">
+                                <div class="cms-mono" style="font-size:12px; word-break:break-all;">${esc(c.filename)}</div>
+                                <div class="cms-mono" style="font-size:10px; color:#a1a1aa;">${esc(c.category)} · ${formatBytes(c.size_bytes)} · ${esc(c.reason)}</div>
+                            </div>
+                            <div class="cms-btn-group">
+                                <button class="cms-btn cms-btn-sm cms-del-corrupt" data-idx="${idx}">Delete</button>
+                                <button class="cms-btn cms-btn-sm cms-btn-primary cms-repair-one" data-idx="${idx}" ${this.busy.repairing ? "disabled" : ""}>Re-download</button>
+                            </div>
+                        </div>
+                    `).join("");
+
         this.bodyEl.innerHTML = `
             <div class="cms-toolbar">
                 <div class="cms-btn-group" style="align-items:center;">
@@ -1358,6 +1457,23 @@ class CloudModelSyncUI {
                     <button id="cms-storage-refresh" class="cms-btn cms-btn-sm">Refresh</button>
                 </div>
                 <button id="cms-export-manifest" class="cms-btn cms-btn-sm">Export Manifest</button>
+            </div>
+
+            <div class="cms-card">
+                <div class="cms-card-row">
+                    <span class="cms-label">Corrupted Download Analyzer</span>
+                    <div class="cms-btn-group">
+                        <button id="cms-scan-corrupt" class="cms-btn cms-btn-sm" ${this.busy.corruptScan ? "disabled" : ""}>
+                            ${this.busy.corruptScan ? "Scanning..." : "Scan Corrupt"}
+                        </button>
+                        ${corruptedList.length > 0 ? `
+                            <button id="cms-repair-all" class="cms-btn cms-btn-sm cms-btn-primary" ${this.busy.repairing ? "disabled" : ""}>
+                                ${this.busy.repairing ? "Repairing..." : `Repair All (${corruptedList.length})`}
+                            </button>
+                        ` : ""}
+                    </div>
+                </div>
+                ${corruptHtml}
             </div>
 
             <div class="cms-card">
@@ -1412,6 +1528,36 @@ class CloudModelSyncUI {
             this.refreshStorage();
         });
         document.getElementById("cms-storage-refresh")?.addEventListener("click", () => this.refreshStorage());
+        document.getElementById("cms-scan-corrupt")?.addEventListener("click", () => this.scanCorruptedModels());
+        document.getElementById("cms-repair-all")?.addEventListener("click", () => {
+            const items = (this.corruptedData?.corrupted || []).map((c) => ({
+                category: c.category,
+                filename: c.filename,
+            }));
+            this.repairCorruptedModels(items);
+        });
+
+        this.bodyEl.querySelectorAll(".cms-del-corrupt").forEach((btn) => {
+            btn.addEventListener("click", async (e) => {
+                const c = (this.corruptedData?.corrupted || [])[Number(e.target.dataset.idx)];
+                if (!c) return;
+                await apiJson("/cloud_model_sync/storage", {
+                    method: "DELETE",
+                    body: JSON.stringify({ category: c.category, filename: c.filename }),
+                });
+                this.setToast(`Deleted corrupted file ${c.filename}`);
+                await this.scanCorruptedModels();
+                await this.refreshStorage();
+            });
+        });
+
+        this.bodyEl.querySelectorAll(".cms-repair-one").forEach((btn) => {
+            btn.addEventListener("click", (e) => {
+                const c = (this.corruptedData?.corrupted || [])[Number(e.target.dataset.idx)];
+                if (!c) return;
+                this.repairCorruptedModels([{ category: c.category, filename: c.filename }]);
+            });
+        });
 
         document.getElementById("cms-export-manifest")?.addEventListener("click", async () => {
             const manifest = await apiJson("/cloud_model_sync/manifest");

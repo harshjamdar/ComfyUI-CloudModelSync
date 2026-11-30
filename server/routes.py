@@ -350,6 +350,56 @@ def register_routes(prompt_server: Any = None) -> bool:
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
+    @routes.get("/api/cloud_model_sync/storage/corrupted")
+    async def api_scan_corrupted(request: web.Request) -> web.Response:
+        category = request.query.get("category") or None
+        try:
+            return web.json_response(_storage_manager.scan_corrupted_models(category=category))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    @routes.post("/api/cloud_model_sync/storage/repair")
+    async def api_repair_corrupted(request: web.Request) -> web.Response:
+        body = await _parse_json(request)
+        items = body.get("items")
+        if not isinstance(items, list):
+            items = [body]
+
+        results: list[dict[str, Any]] = []
+        repaired_count = 0
+        queued_count = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            category = str(item.get("category") or "").strip()
+            filename = str(item.get("filename") or "").strip()
+            if not category or not filename:
+                continue
+            try:
+                res = await _storage_manager.repair_corrupted_model(
+                    category=category,
+                    filename=filename,
+                    resolver=_resolver,
+                    url_override=item.get("url"),
+                )
+                results.append(res)
+                if res.get("deleted"):
+                    repaired_count += 1
+                if res.get("resolved"):
+                    queued_count += 1
+            except Exception as exc:
+                results.append({"ok": False, "category": category, "filename": filename, "error": str(exc)})
+
+        if not results:
+            return web.json_response({"error": "Provide 'category' and 'filename' or 'items'"}, status=400)
+        return web.json_response(
+            {
+                "results": results,
+                "repaired_count": repaired_count,
+                "queued_count": queued_count,
+            }
+        )
+
     @routes.get("/api/cloud_model_sync/manifest")
     async def api_get_manifest(_request: web.Request) -> web.Response:
         return web.json_response(_storage_manager.export_manifest())
