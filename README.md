@@ -26,38 +26,28 @@ Eliminate manual terminal `wget`/`curl` downloads and local browser transfers wh
 
 ---
 
-## Google Colab Direct Install & Launch
+## Google Colab Installation
 
-### Option 1: Single-Cell Colab Install & Launch (Fresh Instance)
-Paste this into a Google Colab cell (with GPU runtime enabled) to install `aria2`, ComfyUI, `ComfyUI-CloudModelSync`, and start ComfyUI:
-
-```python
-# @title Install & Launch ComfyUI + CloudModelSync on Google Colab
-import os
-
-# Optional: set tokens here or configure them later in the UI Token Vault
-# os.environ["HF_TOKEN"] = "hf_..."
-# os.environ["CIVITAI_API_KEY"] = "..."
-
-!apt-get -qq update && apt-get -qq install -y aria2
-![ ! -d /content/ComfyUI ] && git clone https://github.com/comfyanonymous/ComfyUI.git /content/ComfyUI
-%cd /content/ComfyUI
-!pip install -q -r requirements.txt
-
-![ ! -d /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync ] && git clone https://github.com/harshjamdar/ComfyUI-CloudModelSync.git /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync
-!pip install -q -r /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync/requirements.txt
-!pip install -q hf-transfer
-
-# Launch ComfyUI (use Colab port-forwarding or cloudflared)
-!python main.py --listen 0.0.0.0 --port 8188
-```
-
-### Option 2: 1-Line Add to an Existing Colab ComfyUI Notebook
-If ComfyUI is already installed at `/content/ComfyUI`, run this single cell before starting ComfyUI:
+Run this single cell in your Colab notebook (after ComfyUI is cloned to `/content/ComfyUI` and before starting ComfyUI via your preferred tunnel such as Cloudflare/ngrok):
 
 ```bash
 !apt-get -qq update && apt-get -qq install -y aria2 && git clone https://github.com/harshjamdar/ComfyUI-CloudModelSync.git /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync && pip install -q -r /content/ComfyUI/custom_nodes/ComfyUI-CloudModelSync/requirements.txt
 ```
+
+### Optional: Speed Boosters & Environment Tokens
+If you want `hf-transfer` / `boto3` (for S3/R2 sync) or want to pre-load tokens via environment variables before starting ComfyUI:
+
+```python
+import os
+
+# Optional: pre-configure tokens (or set them later in the UI Token Vault)
+# os.environ["HF_TOKEN"] = "hf_..."
+# os.environ["CIVITAI_API_KEY"] = "..."
+
+!pip install -q hf-transfer boto3
+```
+
+*(Note: If your ComfyUI folder is in Google Drive or another path, replace `/content/ComfyUI` with your ComfyUI root path.)*
 
 ---
 
