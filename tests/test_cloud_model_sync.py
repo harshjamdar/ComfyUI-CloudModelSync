@@ -108,9 +108,55 @@ class CloudModelSyncTests(unittest.IsolatedAsyncioTestCase):
         extracted = self.classifier.extract_models_from_workflow(ui_wf)
         self.assertEqual(len(extracted), 2)
 
-    def test_resolver_url_normalization(self) -> None:
+        # Subgraph extraction: inner loader node_type + properties.models overrides outer UUID
+        subgraph_wf = {
+            "nodes": [
+                {
+                    "type": "8b66c757-fe2f-4184-91f3-479a19deb565",
+                    "widgets_values": ["t5gemma_b_b_ul2.safetensors"],
+                }
+            ],
+            "definitions": {
+                "subgraphs": [
+                    {
+                        "id": "8b66c757-fe2f-4184-91f3-479a19deb565",
+                        "nodes": [
+                            {
+                                "type": "CLIPLoader",
+                                "widgets_values": ["t5gemma_b_b_ul2.safetensors"],
+                                "properties": {
+                                    "models": [
+                                        {
+                                            "name": "t5gemma_b_b_ul2.safetensors",
+                                            "url": "https://huggingface.co/Comfy-Org/stable-audio-3/resolve/main/text_encoders/t5gemma_b_b_ul2.safetensors",
+                                            "directory": "text_encoders",
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+        sg_extracted = self.classifier.extract_models_from_workflow(subgraph_wf)
+        self.assertEqual(len(sg_extracted), 1)
+        self.assertEqual(sg_extracted[0]["node_type"], "CLIPLoader")
+        self.assertEqual(sg_extracted[0]["classification"]["model_type"], "text_encoders")
+        self.assertIn("huggingface.co/Comfy-Org/stable-audio-3", sg_extracted[0]["embedded_url"])
+
+        # Regex classification for t5gemma & qwen3.5_2b without node context
+        self.assertEqual(self.classifier.classify("t5gemma_b_b_ul2.safetensors").model_type, "text_encoders")
+        self.assertEqual(self.classifier.classify("qwen3.5_2b_bf16.safetensors").model_type, "text_encoders")
+
+    def test_resolver_url_normalization_and_queries(self) -> None:
         norm = self.resolver.normalize_hf_url("https://huggingface.co/Comfy-Org/flux/blob/main/ae.safetensors")
         self.assertIn("/resolve/main/", norm)
+
+        q_audio = self.resolver._build_hf_search_queries("stable_audio_3_medium_base")
+        self.assertEqual(q_audio[0], "stable audio 3")
+        q_qwen = self.resolver._build_hf_search_queries("qwen3.5_2b_bf16")
+        self.assertEqual(q_qwen[0], "qwen3.5 2b")
 
     async def test_download_manager_streaming_and_sha256(self) -> None:
         payload = b"COMFY_CLOUD_SYNC_TEST_" * 5000

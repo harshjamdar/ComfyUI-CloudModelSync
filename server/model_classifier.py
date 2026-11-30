@@ -111,7 +111,7 @@ REGEX_HEURISTICS: list[tuple[re.Pattern[str], str, float, str]] = [
     (re.compile(r"(?:^|[/_\-.])(controlnet|control[_\-.]?lora|cn[_\-.]|t2i[_\-.]?adapter|canny|depth|openpose|scribble|lineart|softedge|tile)", re.I), "controlnet", 0.84, "Filename matches ControlNet pattern"),
     (re.compile(r"(?:^|[/_\-.])(lora|lycoris|locon|loha|lokr|dora)(?:[/_\-.]|$)", re.I), "loras", 0.86, "Filename or path matches LoRA/LyCORIS pattern"),
     (re.compile(r"(?:^|[/_\-.])(vae|taesd|taef1|taehl|ae\.safetensors|kl[_\-.]?f8)", re.I), "vae", 0.85, "Filename matches VAE pattern"),
-    (re.compile(r"(?:^|[/_\-.])(t5xxl|umt5|pile[_\-.]?t5|clip[_\-.]?l|clip[_\-.]?g|gemma|qwen.*text|llama.*text|text[_\-.]?encoder)", re.I), "text_encoders", 0.85, "Filename matches text encoder pattern"),
+    (re.compile(r"(?:^|[/_\-.])(t5xxl|umt5|t5gemma|pile[_\-.]?t5|clip[_\-.]?l|clip[_\-.]?g|gemma|qwen(?:2|2\.5|3|3\.5)[_\-.]?\d+b|qwen.*text|llama.*text|text[_\-.]?encoder)", re.I), "text_encoders", 0.85, "Filename matches text encoder pattern"),
     (re.compile(r"(?:^|[/_\-.])(flux1[_\-.]?(?:dev|schnell|fill|redux|kontext)|wan2|hunyuan[_\-.]?video|ltxv|ltx[_\-.]?video|cogvideo|sd3[_\-.]?5|auraflow|lumina|qwen[_\-.]?image|cosmos|unet)", re.I), "diffusion_models", 0.78, "Filename matches standalone diffusion model / UNet pattern"),
     (re.compile(r"(?:^|[/_\-.])(sdxl|pony|illustrious|noobai|juggernaut|dreamshaper|epicrealism|realvis|cyberrealistic|ckpt|checkpoint)", re.I), "checkpoints", 0.74, "Filename matches full checkpoint pattern"),
 ]
@@ -494,6 +494,9 @@ class ModelClassifier:
         """Extract all referenced models from either ComfyUI UI graph JSON or API prompt JSON."""
         found: dict[str, dict[str, Any]] = {}
 
+        def _is_uuid_like(val: str | None) -> bool:
+            return bool(val and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", val.strip(), re.I))
+
         def _register(
             filename: str,
             node_type: str | None = None,
@@ -505,6 +508,8 @@ class ModelClassifier:
             key = norm_name.lower()
             existing = found.get(key)
             if existing:
+                if node_type and (not existing.get("node_type") or (_is_uuid_like(existing.get("node_type")) and not _is_uuid_like(node_type))):
+                    existing["node_type"] = node_type
                 if not existing.get("embedded_url") and embedded_url:
                     existing["embedded_url"] = embedded_url
                 if not existing.get("embedded_directory") and embedded_directory:
@@ -521,10 +526,8 @@ class ModelClassifier:
                 "embedded_directory": embedded_directory,
             }
 
-        # Format A: ComfyUI UI Graph JSON ("nodes": [...])
-        nodes = workflow.get("nodes")
-        if isinstance(nodes, list):
-            for node in nodes:
+        def _scan_ui_nodes(node_list: list[Any]) -> None:
+            for node in node_list:
                 if not isinstance(node, dict):
                     continue
                 node_type = str(node.get("type") or node.get("title") or "")
@@ -543,7 +546,7 @@ class ModelClassifier:
 
                 widgets = node.get("widgets_values")
                 if isinstance(widgets, list):
-                    for idx, val in enumerate(widgets):
+                    for val in widgets:
                         if _is_model_filename(val):
                             _register(filename=str(val), node_type=node_type)
                         elif isinstance(val, dict):
@@ -555,6 +558,19 @@ class ModelClassifier:
                     for w_key, w_val in widgets.items():
                         if _is_model_filename(w_val):
                             _register(filename=str(w_val), node_type=node_type, input_name=str(w_key))
+
+        # Format A: ComfyUI UI Graph JSON ("definitions.subgraphs[*].nodes" + top-level "nodes")
+        defs = workflow.get("definitions")
+        if isinstance(defs, dict):
+            subgraphs = defs.get("subgraphs")
+            if isinstance(subgraphs, list):
+                for sg in subgraphs:
+                    if isinstance(sg, dict) and isinstance(sg.get("nodes"), list):
+                        _scan_ui_nodes(sg["nodes"])
+
+        nodes = workflow.get("nodes")
+        if isinstance(nodes, list):
+            _scan_ui_nodes(nodes)
 
         # Format B: ComfyUI API Prompt JSON ({ "1": {"class_type": "...", "inputs": {...}} })
         if not isinstance(nodes, list):

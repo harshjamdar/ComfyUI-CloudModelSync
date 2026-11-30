@@ -18,6 +18,12 @@ from .token_vault import TokenVault
 
 COMFY_MANAGER_MODEL_LIST_URL = "https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/model-list.json"
 COMFY_MANAGER_CACHE_TTL = 86400.0
+COMFY_ORG_INDEX_TTL = 21600.0
+HF_NOISE_TOKENS = frozenset({
+    "bf16", "fp16", "fp8", "fp32", "e4m3fn", "e5m2", "scaled", "gguf",
+    "base", "medium", "small", "large", "pruned", "emaonly", "ema",
+    "safetensors", "ckpt", "pt", "pth", "bin",
+})
 
 PRIORITY_HF_AUTHORS: tuple[str, ...] = (
     "Comfy-Org",
@@ -81,6 +87,8 @@ class ModelResolver:
         self._cm_index_cache: list[dict[str, Any]] | None = None
         self._cm_index_fetched_at: float = 0.0
         self._cm_cache_path = Path.home() / ".config" / "comfyui_cloud_model_sync" / "model_list_cache.json"
+        self._comfy_org_index: dict[str, tuple[str, str, dict[str, Any]]] | None = None
+        self._comfy_org_fetched_at: float = 0.0
 
     @staticmethod
     def normalize_hf_url(url: str) -> str:
@@ -186,12 +194,64 @@ class ModelResolver:
         except Exception:
             return None
 
+    @staticmethod
+    def _build_hf_search_queries(stem: str) -> list[str]:
+        """Build progressive HF search queries preserving version digits and stripping dtype/variant noise."""
+        raw_tokens = [t for t in re.split(r"[_\-]+", stem.strip()) if t]
+        meaningful = [t for t in raw_tokens if t.lower() not in HF_NOISE_TOKENS and (len(t) > 1 or t.isdigit())]
+        if not meaningful:
+            meaningful = [t for t in raw_tokens if len(t) > 1 or t.isdigit()] or [stem]
+
+        queries: list[str] = []
+        for n in (3, 2, 1):
+            if len(meaningful) >= n:
+                q = " ".join(meaningful[:n])
+                if q not in queries:
+                    queries.append(q)
+        return queries
+
+    async def _get_comfy_org_file_index(
+        self,
+        session: aiohttp.ClientSession,
+        headers: dict[str, str],
+    ) -> dict[str, tuple[str, str, dict[str, Any]]]:
+        """Fetch and cache filename -> (repo_id, rfilename, repo_meta) across Comfy-Org repos."""
+        now = time.time()
+        if self._comfy_org_index is not None and (now - self._comfy_org_fetched_at) < COMFY_ORG_INDEX_TTL:
+            return self._comfy_org_index
+
+        index: dict[str, tuple[str, str, dict[str, Any]]] = {}
+        try:
+            async with session.get(
+                "https://huggingface.co/api/models",
+                params={"author": "Comfy-Org", "full": "true", "limit": "250"},
+                headers=headers,
+            ) as resp:
+                if resp.status == 200:
+                    repos = await resp.json()
+                    if isinstance(repos, list):
+                        for repo in repos:
+                            rid = str(repo.get("id") or "")
+                            if not rid:
+                                continue
+                            for sib in repo.get("siblings") or []:
+                                rname = str(sib.get("rfilename") or "")
+                                if any(rname.lower().endswith(ext) for ext in MODEL_EXTENSIONS):
+                                    bname = Path(rname).name.lower()
+                                    if bname not in index:
+                                        index[bname] = (rid, rname, repo)
+                        self._comfy_org_index = index
+                        self._comfy_org_fetched_at = now
+        except Exception:
+            pass
+        return self._comfy_org_index or index
+
     async def _resolve_via_huggingface(
         self,
         filename: str,
         session: aiohttp.ClientSession,
     ) -> ResolutionResult | None:
-        """Search Hugging Face Hub for an exact filename match across priority and general repos."""
+        """Search Hugging Face Hub for an exact filename match across Comfy-Org, priority, and general repos."""
         basename = Path(filename.replace("\\", "/")).name
         stem = _strip_ext(basename)
         hf_token, _ = self.token_vault.get_hf_token()
@@ -199,59 +259,6 @@ class ModelResolver:
         if hf_token:
             headers["Authorization"] = f"Bearer {hf_token}"
 
-        # Build candidate search terms
-        clean_query = re.sub(r"[_\-.]+", " ", stem).strip()
-        tokens = [t for t in clean_query.split() if len(t) > 1]
-        short_query = " ".join(tokens[:4]) if tokens else stem
-
-        # Query priority ComfyUI authors + general search concurrently
-        tasks = [
-            self._search_hf_repos(
-                session,
-                {"author": author, "search": short_query, "limit": "8", "full": "true"},
-                headers,
-            )
-            for author in PRIORITY_HF_AUTHORS[:4]
-        ]
-        tasks.append(
-            self._search_hf_repos(
-                session,
-                {"search": basename, "limit": "12", "full": "true"},
-                headers,
-            )
-        )
-        if short_query.lower() != basename.lower():
-            tasks.append(
-                self._search_hf_repos(
-                    session,
-                    {"search": short_query, "sort": "downloads", "direction": "-1", "limit": "12", "full": "true"},
-                    headers,
-                )
-            )
-
-        batches = await asyncio.gather(*tasks, return_exceptions=True)
-        seen_repos: set[str] = set()
-        candidate_repos: list[dict[str, Any]] = []
-        for batch in batches:
-            if not isinstance(batch, list):
-                continue
-            for repo in batch:
-                rid = repo.get("id")
-                if rid and rid not in seen_repos:
-                    seen_repos.add(rid)
-                    candidate_repos.append(repo)
-
-        # Prioritize trusted ComfyUI authors first
-        def _repo_priority(r: dict[str, Any]) -> tuple[int, int]:
-            rid = str(r.get("id") or "")
-            author = rid.split("/")[0] if "/" in rid else ""
-            is_priority = 1 if author in PRIORITY_HF_AUTHORS else 0
-            downloads = int(r.get("downloads") or 0)
-            return (is_priority, downloads)
-
-        candidate_repos.sort(key=_repo_priority, reverse=True)
-
-        # First pass: inspect siblings already returned by list_models(full=true)
         target_lower = basename.lower()
         norm_rel_lower = filename.replace("\\", "/").lstrip("/").lower()
 
@@ -259,39 +266,90 @@ class ModelResolver:
         matched_rfilename: str | None = None
         matched_meta: dict[str, Any] = {}
 
-        for repo in candidate_repos[:25]:
-            siblings = repo.get("siblings") or []
-            for sib in siblings:
-                rname = str(sib.get("rfilename") or "")
-                r_lower = rname.lower()
-                if r_lower == norm_rel_lower or Path(rname).name.lower() == target_lower:
-                    matched_repo_id = repo.get("id")
-                    matched_rfilename = rname
-                    matched_meta = repo
-                    break
-            if matched_repo_id:
-                break
+        # Fast path: O(1) lookup in Comfy-Org official repo index
+        comfy_index = await self._get_comfy_org_file_index(session, headers)
+        if target_lower in comfy_index:
+            matched_repo_id, matched_rfilename, matched_meta = comfy_index[target_lower]
 
-        # Second pass: fetch full repo details for top 5 priority repos if siblings weren't included
         if not matched_repo_id:
-            detail_tasks = [
-                self._get_hf_repo_details(session, str(repo["id"]), headers)
-                for repo in candidate_repos[:5]
-                if repo.get("id")
+            # Build progressive candidate search queries
+            queries = self._build_hf_search_queries(stem)
+            primary_q = queries[0]
+
+            # Query priority ComfyUI authors + progressive general searches concurrently
+            tasks = [
+                self._search_hf_repos(
+                    session,
+                    {"author": author, "search": primary_q, "limit": "8", "full": "true"},
+                    headers,
+                )
+                for author in PRIORITY_HF_AUTHORS[:4]
             ]
-            details_list = await asyncio.gather(*detail_tasks, return_exceptions=True)
-            for repo in details_list:
-                if not isinstance(repo, dict):
+            for q in queries:
+                tasks.append(
+                    self._search_hf_repos(
+                        session,
+                        {"search": q, "sort": "downloads", "direction": "-1", "limit": "12", "full": "true"},
+                        headers,
+                    )
+                )
+
+            batches = await asyncio.gather(*tasks, return_exceptions=True)
+            seen_repos: set[str] = set()
+            candidate_repos: list[dict[str, Any]] = []
+            for batch in batches:
+                if not isinstance(batch, list):
                     continue
-                for sib in repo.get("siblings") or []:
+                for repo in batch:
+                    rid = repo.get("id")
+                    if rid and rid not in seen_repos:
+                        seen_repos.add(rid)
+                        candidate_repos.append(repo)
+
+            # Prioritize trusted ComfyUI authors first
+            def _repo_priority(r: dict[str, Any]) -> tuple[int, int]:
+                rid = str(r.get("id") or "")
+                author = rid.split("/")[0] if "/" in rid else ""
+                is_priority = 1 if author in PRIORITY_HF_AUTHORS else 0
+                downloads = int(r.get("downloads") or 0)
+                return (is_priority, downloads)
+
+            candidate_repos.sort(key=_repo_priority, reverse=True)
+
+            # First pass: inspect siblings already returned by list_models(full=true)
+            for repo in candidate_repos[:25]:
+                siblings = repo.get("siblings") or []
+                for sib in siblings:
                     rname = str(sib.get("rfilename") or "")
-                    if Path(rname).name.lower() == target_lower:
+                    r_lower = rname.lower()
+                    if r_lower == norm_rel_lower or Path(rname).name.lower() == target_lower:
                         matched_repo_id = repo.get("id")
                         matched_rfilename = rname
                         matched_meta = repo
                         break
                 if matched_repo_id:
                     break
+
+            # Second pass: fetch full repo details for top 5 priority repos if siblings weren't included
+            if not matched_repo_id:
+                detail_tasks = [
+                    self._get_hf_repo_details(session, str(repo["id"]), headers)
+                    for repo in candidate_repos[:5]
+                    if repo.get("id")
+                ]
+                details_list = await asyncio.gather(*detail_tasks, return_exceptions=True)
+                for repo in details_list:
+                    if not isinstance(repo, dict):
+                        continue
+                    for sib in repo.get("siblings") or []:
+                        rname = str(sib.get("rfilename") or "")
+                        if Path(rname).name.lower() == target_lower:
+                            matched_repo_id = repo.get("id")
+                            matched_rfilename = rname
+                            matched_meta = repo
+                            break
+                    if matched_repo_id:
+                        break
 
         if not matched_repo_id or not matched_rfilename:
             return None
@@ -322,7 +380,7 @@ class ModelResolver:
         is_gated = bool(matched_meta.get("gated")) or bool(matched_meta.get("private"))
 
         cls = self.classifier.classify(
-            filename=basename,
+            filename=matched_rfilename,
             url=resolve_url,
             repo_id=matched_repo_id,
         )
