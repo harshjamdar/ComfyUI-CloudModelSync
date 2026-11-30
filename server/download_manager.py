@@ -8,6 +8,7 @@ import importlib.util
 import os
 import re
 import shutil
+import struct
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -227,6 +228,52 @@ class DownloadManager:
         ordered = sorted(self._tasks.values(), key=lambda t: t.created_at, reverse=True)
         return [t.to_dict() for t in ordered]
 
+    @staticmethod
+    def _normalize_download_url(url: str) -> str:
+        """Convert Hugging Face /blob/ web URLs to direct /resolve/ download URLs."""
+        cleaned = url.strip()
+        m = re.match(r"^(https?://(?:huggingface\.co|hf\.co)/[^/]+/[^/]+)/blob/([^/]+/.+)$", cleaned, re.I)
+        if m:
+            return f"{m.group(1)}/resolve/{m.group(2)}"
+        return cleaned
+
+    @staticmethod
+    def _validate_downloaded_file(path: Path) -> str | None:
+        """Reject HTML/JSON error pages and malformed .safetensors files."""
+        if not path.exists():
+            return "Downloaded file does not exist on disk"
+        size = path.stat().st_size
+        if size == 0:
+            return "Downloaded file is empty (0 bytes)"
+
+        with open(path, "rb") as f:
+            head = f.read(512)
+
+        stripped = head.lstrip()
+        lower_prefix = stripped[:64].lower()
+        if (
+            lower_prefix.startswith(b"<!doctype html")
+            or lower_prefix.startswith(b"<html")
+            or lower_prefix.startswith(b"<head")
+            or lower_prefix.startswith(b"<?xml")
+            or lower_prefix.startswith(b'{"error"')
+        ):
+            return (
+                "Server returned an HTML/error page instead of a model file "
+                "(check if the URL is a direct download link or requires an HF_TOKEN / CIVITAI_API_KEY)."
+            )
+
+        if path.suffix.lower() == ".safetensors":
+            if len(head) < 10:
+                return "Invalid .safetensors file: file is too small"
+            header_len = struct.unpack("<Q", head[:8])[0]
+            if header_len == 0 or header_len > 100 * 1024 * 1024 or not head[8:16].lstrip().startswith(b"{"):
+                return (
+                    "Downloaded file is not a valid .safetensors binary "
+                    "(server likely returned a webpage or login redirect)."
+                )
+        return None
+
     def enqueue(
         self,
         url: str,
@@ -240,10 +287,11 @@ class DownloadManager:
         safe_rel = _sanitize_relative_filename(filename)
         resolved_dir = target_dir or self.classifier.resolve_target_directory(model_type)
         dest_path = Path(resolved_dir) / safe_rel
+        normalized_url = self._normalize_download_url(url)
 
         task = DownloadTask(
             task_id=uuid.uuid4().hex[:12],
-            url=url.strip(),
+            url=normalized_url,
             filename=safe_rel,
             model_type=model_type,
             target_dir=str(Path(resolved_dir)),
@@ -365,6 +413,11 @@ class DownloadManager:
                         await self._download_with_aiohttp(task, auth_url, headers)
 
                 if task.status != "cancelled":
+                    validation_err = await asyncio.to_thread(self._validate_downloaded_file, dest)
+                    if validation_err:
+                        dest.unlink(missing_ok=True)
+                        raise RuntimeError(validation_err)
+
                     if self.verify_sha256 and task.expected_sha256 and dest.exists():
                         actual = await asyncio.to_thread(self._compute_sha256, dest)
                         task.actual_sha256 = actual

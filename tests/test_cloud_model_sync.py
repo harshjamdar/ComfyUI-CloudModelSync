@@ -159,14 +159,20 @@ class CloudModelSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(q_qwen[0], "qwen3.5 2b")
 
     async def test_download_manager_streaming_and_sha256(self) -> None:
-        payload = b"COMFY_CLOUD_SYNC_TEST_" * 5000
+        hdr = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
+        payload = struct.pack("<Q", len(hdr)) + hdr + (b"\x00" * 50000)
         good_sha = hashlib.sha256(payload).hexdigest()
+        html_payload = b"<!DOCTYPE html><html><head><title>Hugging Face</title></head><body>Webpage</body></html>"
 
         async def handle_dl(_request: web.Request) -> web.Response:
             return web.Response(body=payload, headers={"Content-Length": str(len(payload))})
 
+        async def handle_html(_request: web.Request) -> web.Response:
+            return web.Response(body=html_payload, headers={"Content-Length": str(len(html_payload))})
+
         app = web.Application()
         app.router.add_get("/model.safetensors", handle_dl)
+        app.router.add_get("/html_page", handle_html)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -174,6 +180,11 @@ class CloudModelSyncTests(unittest.IsolatedAsyncioTestCase):
         port = site._server.sockets[0].getsockname()[1]
 
         try:
+            self.assertEqual(
+                self.dm._normalize_download_url("https://huggingface.co/org/repo/blob/main/a.safetensors"),
+                "https://huggingface.co/org/repo/resolve/main/a.safetensors",
+            )
+
             task = self.dm.enqueue(
                 f"http://127.0.0.1:{port}/model.safetensors",
                 "good_model.safetensors",
@@ -204,6 +215,21 @@ class CloudModelSyncTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(bad_task.status, "failed")
             self.assertFalse(bad_task.sha256_verified)
+
+            html_task = self.dm.enqueue(
+                f"http://127.0.0.1:{port}/html_page",
+                "fake_html.safetensors",
+                "loras",
+                total_bytes=len(html_payload),
+            )
+            for _ in range(50):
+                if html_task.status in ("completed", "failed"):
+                    break
+                await asyncio.sleep(0.05)
+
+            self.assertEqual(html_task.status, "failed")
+            self.assertIn("HTML", html_task.error or "")
+            self.assertFalse(Path(html_task.destination).exists())
         finally:
             await runner.cleanup()
 

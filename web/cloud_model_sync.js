@@ -513,12 +513,20 @@ class CloudModelSyncUI {
         };
         this._updateBadges = updateBadges;
 
+        const floating = document.createElement("button");
+        floating.id = "cms-floating-btn";
+        floating.title = "Open CloudModelSync (Alt+M)";
+        floating.innerHTML = `<span>CloudModelSync</span><span class="cms-badge cms-active-badge hidden">0</span>`;
+        floating.addEventListener("click", () => this.toggle());
+        document.body.appendChild(floating);
+
         const tryAttachMenu = () => {
-            const menuGroup = document.querySelector(".comfyui-menu .comfyui-button-group, .comfyui-menu-right, .comfy-menu");
-            if (menuGroup && !document.getElementById("cms-menu-btn")) {
+            const menuGroup = document.querySelector(".comfyui-menu .comfyui-button-group, .comfyui-menu-right");
+            if (menuGroup && menuGroup.offsetParent !== null && !document.getElementById("cms-menu-btn")) {
                 const btn = document.createElement("button");
                 btn.id = "cms-menu-btn";
                 btn.className = "cms-menu-btn";
+                btn.title = "Open CloudModelSync (Alt+M)";
                 btn.innerHTML = `<span>CloudSync</span><span class="cms-badge cms-active-badge hidden">0</span>`;
                 btn.addEventListener("click", () => this.toggle());
                 menuGroup.appendChild(btn);
@@ -528,21 +536,23 @@ class CloudModelSyncUI {
         };
 
         if (!tryAttachMenu()) {
-            const floating = document.createElement("button");
-            floating.id = "cms-floating-btn";
-            floating.innerHTML = `<span>CloudModelSync</span><span class="cms-badge cms-active-badge hidden">0</span>`;
-            floating.addEventListener("click", () => this.toggle());
-            document.body.appendChild(floating);
-
             const observer = new MutationObserver(() => {
                 if (tryAttachMenu()) {
-                    floating.remove();
                     observer.disconnect();
                 }
             });
             observer.observe(document.body, { childList: true, subtree: true });
             setTimeout(() => observer.disconnect(), 8000);
         }
+
+        window.addEventListener("keydown", (e) => {
+            if (e.altKey && e.key.toLowerCase() === "m") {
+                e.preventDefault();
+                this.toggle();
+            } else if (e.key === "Escape" && this.isOpen) {
+                this.close();
+            }
+        });
     }
 
     _hookWorkflowLoad() {

@@ -121,14 +121,22 @@ def register_routes(prompt_server: Any = None) -> bool:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            url = str(item.get("url") or "").strip()
+            url = _resolver.normalize_hf_url(str(item.get("url") or "").strip())
             filename = str(item.get("filename") or "").strip()
             if not url.startswith(("http://", "https://")) or not filename:
                 continue
+            total_bytes = int(item.get("total_bytes") or item.get("size_bytes") or 0)
+            if "civitai.com/models/" in url.lower():
+                try:
+                    inspected = await _resolver.inspect_url(url, filename_override=filename)
+                    url = inspected.get("resolved_url") or url
+                    if not total_bytes:
+                        total_bytes = int(inspected.get("size_bytes") or 0)
+                except Exception:
+                    pass
             model_type = str(item.get("model_type") or "").strip()
             if not model_type:
                 model_type = _classifier.classify(filename=filename, url=url).model_type
-            total_bytes = int(item.get("total_bytes") or item.get("size_bytes") or 0)
             target_dir = item.get("target_dir")
             expected_sha256 = item.get("sha256") or item.get("expected_sha256")
             task = _download_manager.enqueue(
