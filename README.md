@@ -8,18 +8,19 @@ Eliminate manual terminal `wget`/`curl` downloads and local browser transfers wh
 
 ## Features
 
-- **Auto-Detect on Workflow Load**: Automatically scans loaded or dropped `.json` / `.png` workflows for missing models and surfaces a one-click monochrome banner.
+- **Auto-Detect on Workflow Load (Including Subgraphs)**: Automatically scans loaded or dropped `.json` / `.png` workflows (including `definitions.subgraphs`) for missing models and surfaces a one-click monochrome banner.
 - **Autonomous Model URL Resolver**: Resolves missing model filenames without embedded URLs across:
   1. Embedded workflow `properties.models` URLs
   2. ComfyUI-Manager community index (`model-list.json`, 24h cached)
-  3. Hugging Face Hub API (prioritizing `Comfy-Org`, `Kijai`, `city96`, `black-forest-labs`, `stabilityai`, `lllyasviel`, `Lightricks`, `Wan-AI`)
+  3. Official `Comfy-Org` Hugging Face file index (6h cached) + Hugging Face Hub API (prioritizing `Comfy-Org`, `Kijai`, `city96`, `black-forest-labs`, `stabilityai`, `lllyasviel`, `Lightricks`, `Wan-AI`)
   4. Civitai API
 - **Smart 9-Category Classifier**: Routes models into the exact ComfyUI directory (`checkpoints`, `diffusion_models`, `loras`, `text_encoders`, `vae`, `latent_upscale_models`, `controlnet`, `clip_vision`, `upscale_models`) using workflow node context, remote `.safetensors` HTTP `Range` header inspection, and regex heuristics.
-- **Multi-Engine Downloader + SHA-256 Verification**:
+- **Multi-Engine Downloader + Binary Validation & SHA-256**:
   - `aria2c` (`-x 16 -s 16 -k 1M`) with configurable connections & bandwidth limits
   - `aiohttp` async streaming fallback with `.part` resume and safe cross-host redirect `Authorization` stripping (for S3/R2 pre-signed URLs)
   - Optional `hf_transfer` acceleration for datacenter Hugging Face links
-  - Automatic SHA-256 checksum verification + live `app.refreshComboInNodes()` on completion
+  - Automatic HF `/blob/` → `/resolve/` and Civitai page URL normalization, post-download HTML/header validation, SHA-256 checksum verification, and live `app.refreshComboInNodes()` on completion
+- **Corrupted Download Analyzer & Auto-Repair**: Scans local model folders for 0-byte files, HTML error pages saved as models, truncated `.safetensors`, invalid `.gguf` headers, and leftover `.part`/`.aria2` files—with one-click delete & automatic re-download.
 - **Smart URL, HF Repo Browser & Bulk Manifest Import**: Analyze any HF/Civitai/direct URL, browse a Hugging Face repository tree with checkboxes, or paste bulk URLs / `models.json` manifests.
 - **Storage & Cloud Cache Sync**: Inspect disk usage per category, delete unused weights safely, export `models.json` manifests, and push/pull your model library to a private Hugging Face repo or S3 / Cloudflare R2 bucket.
 - **Persistent Token Vault**: Masked server-side storage (`0o600` POSIX) for `HF_TOKEN`, `CIVITAI_API_KEY`, and custom domain `Authorization: Bearer` rules.
@@ -75,7 +76,7 @@ pip install -r requirements.txt
 pip install hf-transfer boto3  # optional
 ```
 
-Restart ComfyUI, then click **CloudSync** in the top menu bar (or the bottom-right pill button).
+Restart ComfyUI, then click **CloudModelSync** next to the **Manager** button in the top action bar (or press **`Alt+M`**).
 
 ---
 
@@ -122,6 +123,8 @@ ComfyUI-CloudModelSync/
 | `POST` | `/api/cloud_model_sync/settings` | Update engine, concurrency, aria2 connections, bandwidth, SHA-256 |
 | `GET` | `/api/cloud_model_sync/storage` | List local models and disk usage |
 | `DELETE` | `/api/cloud_model_sync/storage` | Safely delete a local model file |
+| `GET` | `/api/cloud_model_sync/storage/corrupted` | Scan local model folders for HTML/truncated/partial files |
+| `POST` | `/api/cloud_model_sync/storage/repair` | Delete corrupted file(s) and auto-resolve + re-download |
 | `GET` | `/api/cloud_model_sync/manifest` | Export local models as a portable `models.json` manifest |
 | `GET` | `/api/cloud_model_sync/cloud_cache/config` | Get masked cloud cache config (HF private repo / S3 / R2) |
 | `POST` | `/api/cloud_model_sync/cloud_cache/config` | Update cloud cache config |
